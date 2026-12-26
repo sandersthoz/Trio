@@ -1,0 +1,68 @@
+name: Trio build retry monitor
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+concurrency:
+  group: trio-build-retry-monitor
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.repository == 'sandersthoz/Trio' && github.ref == 'refs/heads/dev' && vars.TRIO_RETRIES_PAUSED != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check the latest dev build and retry a failure up to three times
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import datetime, json, os, subprocess
+
+          def api(path, method='GET'):
+              url = 'repos/sandersthoz/Trio/actions/' + path
+              data = subprocess.check_output(['gh', 'api', '--method', method, url])
+              return json.loads(data) if data.strip() else None
+
+          def stop(reason):
+              print(reason)
+              raise SystemExit(0)
+
+          def timestamp(s):
+              return datetime.datetime.fromisoformat(s.replace('Z', '+00:00')).timestamp()
+
+          build = 'workflows/build_trio.yml'
+          runs = api(build + '/runs?branch=dev&per_page=1')['workflow_runs']
+          if not runs:
+              stop('No dev builds.')
+          r = runs[0]
+          if (r['event'] != 'workflow_dispatch' or r['head_branch'] != 'dev'
+              or r['actor']['login'] not in ('um17tjs', 'sandersthoz')
+              or r['status'] != 'completed' or r['conclusion'] != 'failure'):
+              stop('No eligible failed manual build.')
+          if r['run_attempt'] >= 4:
+              stop('Four attempts reached. Review the build log.')
+          age = datetime.datetime.now(datetime.timezone.utc).timestamp() - timestamp(r['updated_at'])
+          if age < 1800:
+              stop('Wait at least 30 minutes after a failure.')
+          if os.environ['GITHUB_EVENT_NAME'] == 'schedule':
+              installed = api('workflows/trio_retry.yml')['created_at']
+              if age > 21600 or timestamp(r['updated_at']) <= timestamp(installed):
+                  stop('Outside the six-hour retry window or before installation.')
+          elif age > 7 * 86400:
+              stop('Start a fresh build for failures older than a week.')
+
+          state = api(build)['state']
+          if state == 'disabled_manually':
+              api(build + '/enable', 'PUT')
+          elif state != 'active':
+              stop('Workflow unavailable: ' + state)
+          latest = api(build + '/runs?branch=dev&per_page=1')['workflow_runs'][0]
+          if any(latest[k] != r[k] for k in ('id', 'status', 'conclusion', 'run_attempt')):
+              stop('Build changed while checking.')
+          api('runs/' + str(r['id']) + '/rerun', 'POST')
+          print('Requested attempt', r['run_attempt'] + 1, r['html_url'])
