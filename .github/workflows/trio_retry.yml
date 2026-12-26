@@ -16,16 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Check the latest dev build and retry a failure up to three times
+      - name: Start the monthly dev build or retry a failed build
         env:
           GH_TOKEN: ${{ github.token }}
         shell: python
         run: |
           import datetime, json, os, subprocess
 
-          def api(path, method='GET'):
+          def api(path, method='GET', *args):
               url = 'repos/sandersthoz/Trio/actions/' + path
-              data = subprocess.check_output(['gh', 'api', '--method', method, url])
+              data = subprocess.check_output(['gh', 'api', '--method', method, url, *args])
               return json.loads(data) if data.strip() else None
 
           def stop(reason):
@@ -37,13 +37,27 @@ jobs:
 
           build = 'workflows/build_trio.yml'
           runs = api(build + '/runs?branch=dev&per_page=1')['workflow_runs']
+          now = datetime.datetime.now(datetime.timezone.utc)
+          # Check throughout the first UTC day in case GitHub delays a scheduled tick.
+          if (os.environ['GITHUB_EVENT_NAME'] == 'schedule' and now.day == 1
+              and (not runs or timestamp(runs[0]['created_at']) < now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())):
+              if runs and runs[0]['status'] != 'completed':
+                  stop('A build is already in progress.')
+              state = api(build)['state']
+              if state == 'disabled_manually':
+                  api(build + '/enable', 'PUT')
+              elif state != 'active':
+                  stop('Workflow unavailable: ' + state)
+              api(build + '/dispatches', 'POST', '-f', 'ref=dev')
+              stop('Requested the monthly Trio build on dev.')
+
           if not runs:
               stop('No dev builds.')
           r = runs[0]
           if (r['event'] != 'workflow_dispatch' or r['head_branch'] != 'dev'
-              or r['actor']['login'] not in ('um17tjs', 'sandersthoz')
+              or r['actor']['login'] not in ('um17tjs', 'sandersthoz', 'github-actions[bot]')
               or r['status'] != 'completed' or r['conclusion'] != 'failure'):
-              stop('No eligible failed manual build.')
+              stop('No eligible failed build.')
           if r['run_attempt'] >= 4:
               stop('Four attempts reached. Review the build log.')
           age = datetime.datetime.now(datetime.timezone.utc).timestamp() - timestamp(r['updated_at'])
